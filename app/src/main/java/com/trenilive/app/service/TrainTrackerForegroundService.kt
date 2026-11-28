@@ -8,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
 import android.media.MediaMetadata
 import android.media.session.MediaSession
@@ -59,10 +60,14 @@ class TrainTrackerForegroundService : Service() {
                 putExtra(EXTRA_TRAIN_NUMBER, trainNumber)
                 stationId?.let { putExtra(EXTRA_STATION_ID, it) }
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (e: Throwable) {
+                Log.e("TrainTrackerService", "Impossibile avviare il servizio da background su Android/Samsung: ${e.message}", e)
             }
         }
 
@@ -71,7 +76,11 @@ class TrainTrackerForegroundService : Service() {
                 action = ACTION_STOP_TRACKING
                 putExtra(EXTRA_TRAIN_NUMBER, trainNumber)
             }
-            context.startService(intent)
+            try {
+                context.startService(intent)
+            } catch (e: Throwable) {
+                Log.e("TrainTrackerService", "Impossibile fermare il servizio: ${e.message}", e)
+            }
         }
     }
 
@@ -99,7 +108,7 @@ class TrainTrackerForegroundService : Service() {
                         isActive = true
                     }
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 e.printStackTrace()
             }
         }
@@ -111,7 +120,7 @@ class TrainTrackerForegroundService : Service() {
                 nativeMediaSession?.isActive = false
                 nativeMediaSession?.release()
                 nativeMediaSession = null
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 e.printStackTrace()
             }
         }
@@ -128,6 +137,20 @@ class TrainTrackerForegroundService : Service() {
         } else {
             releaseMediaSessionBypass()
         }
+
+        // PER GARANTIRE LA REGOLA DEI 5 SECONDI SU ANDROID 8.0+ / SAMSUNG ONE UI:
+        // Passa SUBITO in foreground con una notifica iniziale di cortesia!
+        val fallbackNotifId = if (trainNumber.isNotBlank()) getNotificationIdForTrain(trainNumber) else 9999
+        val fallbackNotif = buildNotification(
+            trainNumber = if (trainNumber.isNotBlank()) trainNumber else "Live Tracker",
+            title = if (trainNumber.isNotBlank()) "Treno $trainNumber" else "TreniLive Tracker",
+            shortContent = "Aggiornamento in corso...",
+            expandedContent = "Collegamento ai servizi Trenitalia...",
+            progress = 0,
+            chipText = "LIV",
+            isInitial = true
+        )
+        startForegroundSafely(fallbackNotifId, fallbackNotif)
 
         when (action) {
             ACTION_START_TRACKING -> {
@@ -147,7 +170,11 @@ class TrainTrackerForegroundService : Service() {
                     val job = trackingJobs[num]
                     if (job != null && job.isActive) {
                         serviceScope.launch {
-                            updateNotificationForTrain(num, null, null)
+                            try {
+                                updateNotificationForTrain(num, null, null)
+                            } catch (e: Throwable) {
+                                Log.e("TrainTrackerService", "Errore refresh notifica per $num: ${e.message}")
+                            }
                         }
                     }
                 }
@@ -155,6 +182,23 @@ class TrainTrackerForegroundService : Service() {
         }
 
         return START_STICKY
+    }
+
+    private fun startForegroundSafely(notifId: Int, notification: Notification) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                }
+                startForeground(notifId, notification, fgsType)
+            } else {
+                startForeground(notifId, notification)
+            }
+        } catch (e: Throwable) {
+            Log.e("TrainTrackerService", "Errore startForegroundSafely: ${e.message}", e)
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -179,7 +223,7 @@ class TrainTrackerForegroundService : Service() {
             isInitial = true
         )
 
-        startForeground(notifId, initialNotif)
+        startForegroundSafely(notifId, initialNotif)
 
         val job = serviceScope.launch {
             var currentStationId = providedStationId
@@ -189,10 +233,10 @@ class TrainTrackerForegroundService : Service() {
                     updateNotificationForTrain(trainNumber, currentStationId) { newStationId ->
                         currentStationId = newStationId
                     }
-                } catch (e: Exception) {
-                    Log.e("TrainTrackerService", "Errore tracciamento $trainNumber: ${e.message}")
+                } catch (e: Throwable) {
+                    Log.e("TrainTrackerService", "Errore ciclo tracciamento $trainNumber: ${e.message}")
                 }
-                delay(30_000) // Polling ogni 30s per il servizio in background (allineato con CACHE_TTL di ViaggiaTreno)
+                delay(30_000) // Polling ogni 30s per il servizio in background
             }
         }
 
@@ -200,16 +244,20 @@ class TrainTrackerForegroundService : Service() {
     }
 
     private fun stopTrackingForTrain(trainNumber: String) {
-        trackingJobs[trainNumber]?.cancel()
-        trackingJobs.remove(trainNumber)
+        try {
+            trackingJobs[trainNumber]?.cancel()
+            trackingJobs.remove(trainNumber)
 
-        val notifId = getNotificationIdForTrain(trainNumber)
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.cancel(notifId)
+            val notifId = getNotificationIdForTrain(trainNumber)
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.cancel(notifId)
 
-        if (trackingJobs.isEmpty()) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            if (trackingJobs.isEmpty()) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+        } catch (e: Throwable) {
+            Log.e("TrainTrackerService", "Errore arresto tracciamento $trainNumber: ${e.message}")
         }
     }
 
@@ -270,16 +318,20 @@ class TrainTrackerForegroundService : Service() {
     }
 
     private fun updateNotificationError(trainNumber: String, message: String) {
-        val notification = buildNotification(
-            trainNumber = trainNumber,
-            title = "Treno $trainNumber",
-            shortContent = "Errore aggiornamento: $message",
-            expandedContent = "Errore aggiornamento: $message",
-            progress = 0,
-            chipText = "ERR",
-            isInitial = false
-        )
-        notifySafely(trainNumber, notification)
+        try {
+            val notification = buildNotification(
+                trainNumber = trainNumber,
+                title = "Treno $trainNumber",
+                shortContent = "Errore aggiornamento: $message",
+                expandedContent = "Errore aggiornamento: $message",
+                progress = 0,
+                chipText = "ERR",
+                isInitial = false
+            )
+            notifySafely(trainNumber, notification)
+        } catch (e: Throwable) {
+            Log.e("TrainTrackerService", "Errore invio notifica di errore: ${e.message}")
+        }
     }
 
     private fun buildNotificationFromStatus(trainNumber: String, status: TrainStatus): Notification {
@@ -328,7 +380,7 @@ class TrainTrackerForegroundService : Service() {
                     .putLong(MediaMetadata.METADATA_KEY_DURATION, 100000L)
                     .build()
                 nativeMediaSession?.setMetadata(metadata)
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 e.printStackTrace()
             }
         }
@@ -416,9 +468,13 @@ class TrainTrackerForegroundService : Service() {
                 )
 
             if (nativeMediaSession != null) {
-                nativeMediaSession?.sessionToken?.let { token ->
-                    val mediaStyle = Notification.MediaStyle().setMediaSession(token)
-                    builder.setStyle(mediaStyle)
+                try {
+                    nativeMediaSession?.sessionToken?.let { token ->
+                        val mediaStyle = Notification.MediaStyle().setMediaSession(token)
+                        builder.setStyle(mediaStyle)
+                    }
+                } catch (e: Throwable) {
+                    e.printStackTrace()
                 }
             } else {
                 if (Build.VERSION.SDK_INT >= 35) {
@@ -439,7 +495,6 @@ class TrainTrackerForegroundService : Service() {
                             e.printStackTrace()
                         }
 
-                        // RECUPERA LE FERMATE MONITORATE SPECIFICHE PER QUESTO TRENO/TRATTA COMPONENTE
                         val liveManager = LiveTrainManager(this)
                         val activeConfig = liveManager.getLiveTrains().firstOrNull {
                             it.trainNumber == trainNumber || it.getEffectiveLegs().any { leg -> leg.trainNumber == trainNumber }
@@ -458,7 +513,7 @@ class TrainTrackerForegroundService : Service() {
                                     val pointObj = try {
                                         val pointConstructor = pointClass.getDeclaredConstructor(Int::class.javaPrimitiveType)
                                         pointConstructor.newInstance(pct)
-                                    } catch (e: Exception) {
+                                    } catch (e: Throwable) {
                                         val pointConstructor = pointClass.declaredConstructors.firstOrNull()
                                         pointConstructor?.newInstance()
                                     }
@@ -523,7 +578,7 @@ class TrainTrackerForegroundService : Service() {
                     )
                     .build()
                 nativeMediaSession?.setPlaybackState(state)
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 e.printStackTrace()
             }
         }
@@ -534,24 +589,28 @@ class TrainTrackerForegroundService : Service() {
         val notifId = getNotificationIdForTrain(trainNumber)
         try {
             nm.notify(notifId, notification)
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.e("TrainTrackerService", "Errore invio notifica per $trainNumber: ${e.message}")
         }
     }
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "Live Activity In Viaggio",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "Notifiche live in tempo reale per lo stato dei treni con aggiornamento continuo."
-                setShowBadge(true)
-            }
+            try {
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    "Live Activity In Viaggio",
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = "Notifiche live in tempo reale per lo stato dei treni con aggiornamento continuo."
+                    setShowBadge(true)
+                }
 
-            val manager = getSystemService(NotificationManager::class.java)
-            manager?.createNotificationChannel(channel)
+                val manager = getSystemService(NotificationManager::class.java)
+                manager?.createNotificationChannel(channel)
+            } catch (e: Throwable) {
+                Log.e("TrainTrackerService", "Errore creazione canale notifiche: ${e.message}")
+            }
         }
     }
 

@@ -19,29 +19,37 @@ import kotlin.math.abs
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
-            LiveTrainScheduler.scheduleAlarmsAndCheckActiveTrains(context)
+            try {
+                LiveTrainScheduler.scheduleAlarmsAndCheckActiveTrains(context)
+            } catch (e: Throwable) {
+                Log.e("BootReceiver", "Errore BOOT_COMPLETED: ${e.message}", e)
+            }
         }
     }
 }
 
 class AlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val trainNumber = intent.getStringExtra(LiveTrainScheduler.EXTRA_TRAIN_NUMBER)
-        val stationId = intent.getStringExtra(LiveTrainScheduler.EXTRA_STATION_ID)
+        try {
+            val trainNumber = intent.getStringExtra(LiveTrainScheduler.EXTRA_TRAIN_NUMBER)
+            val stationId = intent.getStringExtra(LiveTrainScheduler.EXTRA_STATION_ID)
 
-        Log.d("LiveTrainScheduler", "AlarmReceiver scattato per treno $trainNumber!")
+            Log.d("LiveTrainScheduler", "AlarmReceiver scattato per treno $trainNumber!")
 
-        if (!trainNumber.isNullOrBlank()) {
-            val liveManager = LiveTrainManager(context)
-            if (!liveManager.isStoppedForToday(trainNumber)) {
-                TrainTrackerForegroundService.startService(
-                    context = context,
-                    trainNumber = trainNumber,
-                    stationId = stationId
-                )
+            if (!trainNumber.isNullOrBlank()) {
+                val liveManager = LiveTrainManager(context)
+                if (!liveManager.isStoppedForToday(trainNumber)) {
+                    TrainTrackerForegroundService.startService(
+                        context = context,
+                        trainNumber = trainNumber,
+                        stationId = stationId
+                    )
+                }
             }
+            LiveTrainScheduler.scheduleAlarmsAndCheckActiveTrains(context)
+        } catch (e: Throwable) {
+            Log.e("AlarmReceiver", "Errore gestito in AlarmReceiver: ${e.message}", e)
         }
-        LiveTrainScheduler.scheduleAlarmsAndCheckActiveTrains(context)
     }
 }
 
@@ -84,7 +92,7 @@ object LiveTrainScheduler {
             val h = parts[0].toInt()
             val m = parts[1].toInt()
             Pair(h, m)
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             null
         }
     }
@@ -163,7 +171,7 @@ object LiveTrainScheduler {
         val systemNextAlarmClock = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             try {
                 alarmManager?.nextAlarmClock?.triggerTime
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 null
             }
         } else null
@@ -248,7 +256,7 @@ object LiveTrainScheduler {
                             try {
                                 val alarmClockInfo = AlarmManager.AlarmClockInfo(nextAlarmMs, pendingIntent)
                                 alarmManager.setAlarmClock(alarmClockInfo, pendingIntent)
-                            } catch (e: Exception) {
+                            } catch (e: Throwable) {
                                 alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, nextAlarmMs, pendingIntent)
                             }
                         } else {
@@ -260,7 +268,7 @@ object LiveTrainScheduler {
                         }
                         val formattedDate = SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale.ITALY).format(Date(nextAlarmMs))
                         Log.d("LiveTrainScheduler", "Alarm programmato con successo per Treno ${leg.trainNumber} alle $formattedDate")
-                    } catch (e: Exception) {
+                    } catch (e: Throwable) {
                         Log.e("LiveTrainScheduler", "Errore impostazione allarme esatto per Treno ${leg.trainNumber}: ${e.message}")
                     }
                 }
